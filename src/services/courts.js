@@ -155,14 +155,15 @@ export async function createCourt({ name, type, price, description, imageFiles, 
 
 // Update court (admin only)
 export async function updateCourt(courtId, { name, type, price, description, imageFiles, pricingRules, maxPlayers }) {
-  // Upload new images if provided
+  // Upload new images if provided, but keep old images until DB update succeeds
   let newImages = [];
+  let oldImagePaths = [];
   const filesArray = imageFiles ? Array.from(imageFiles) : [];
 
   console.log(`[updateCourt] courtId=${courtId}, filesCount=${filesArray.length}`);
 
   if (filesArray.length > 0) {
-    // Fetch old images before uploading new ones
+    // Fetch old images before uploading new ones so we can clean them up AFTER DB commit
     const { data: currentCourt } = await supabase
       .from('courts')
       .select('images')
@@ -170,14 +171,11 @@ export async function updateCourt(courtId, { name, type, price, description, ima
       .eq('company_id', getCompanyId())
       .single();
 
-    newImages = await uploadCourtImages(filesArray);
+    oldImagePaths = (currentCourt?.images || [])
+      .map(img => img?.path)
+      .filter(Boolean);
 
-    // Remove old images from storage after successful upload
-    if (newImages.length > 0 && currentCourt?.images?.length > 0) {
-      const pathsToDelete = currentCourt.images.map(img => img.path);
-      console.log(`[updateCourt] Deleting old images:`, pathsToDelete);
-      await supabase.storage.from('court-images').remove(pathsToDelete);
-    }
+    newImages = await uploadCourtImages(filesArray);
   }
 
   const updateData = {
@@ -211,14 +209,36 @@ export async function updateCourt(courtId, { name, type, price, description, ima
     .eq('company_id', getCompanyId())
     .select();
 
-  if (error) {
-    console.error('[updateCourt] DB update error:', error);
-    throw error;
-  }
+  if (error || !data || data.length === 0) {
+    // Roll back newly uploaded files so they don't sit orphaned in storage
+    if (newImages.length > 0) {
+      const uploadedPaths = newImages.map(img => img.path).filter(Boolean);
+      if (uploadedPaths.length > 0) {
+        await supabase.storage.from('court-images').remove(uploadedPaths).catch((cleanupErr) => {
+          console.warn('[updateCourt] Failed to roll back uploaded images:', cleanupErr);
+        });
+      }
+    }
 
-  if (!data || data.length === 0) {
+    if (error) {
+      console.error('[updateCourt] DB update error:', error);
+      throw error;
+    }
+
     console.error('[updateCourt] No rows updated. Possible RLS/ownership restriction or missing row.', { courtId, updateData });
     throw new Error('Failed to update court. You may not have permission to edit this court.');
+  }
+
+  // Remove old images from storage ONLY after the DB row was updated
+  if (newImages.length > 0 && oldImagePaths.length > 0) {
+    const newPathSet = new Set(newImages.map(img => img.path));
+    const pathsToDelete = oldImagePaths.filter(p => !newPathSet.has(p));
+    if (pathsToDelete.length > 0) {
+      console.log(`[updateCourt] Deleting replaced images:`, pathsToDelete);
+      await supabase.storage.from('court-images').remove(pathsToDelete).catch((cleanupErr) => {
+        console.warn('[updateCourt] Failed to remove old images after DB update:', cleanupErr);
+      });
+    }
   }
 
   const { data: authData } = await supabase.auth.getUser();
@@ -282,12 +302,6 @@ export async function deleteCourt(courtId) {
     .eq('company_id', getCompanyId())
     .single();
 
-  // Delete images from storage
-  if (court?.images?.length) {
-    const paths = court.images.map(img => img.path);
-    await supabase.storage.from('court-images').remove(paths);
-  }
-
   // Clean up admin-blocked slots that belong to this court (best effort).
   await supabase
     .from('blocked_time_slots')
@@ -316,6 +330,16 @@ export async function deleteCourt(courtId) {
 
   if (!data || data.length === 0) {
     throw new Error('Court not found or delete permission denied. Check RLS policies.');
+  }
+
+  // Delete images from storage ONLY after the court row is deleted
+  if (court?.images?.length) {
+    const paths = court.images.map(img => img?.path).filter(Boolean);
+    if (paths.length > 0) {
+      await supabase.storage.from('court-images').remove(paths).catch((err) => {
+        console.warn('[deleteCourt] Could not remove court images from storage:', err);
+      });
+    }
   }
 
   const { data: authData } = await supabase.auth.getUser();
